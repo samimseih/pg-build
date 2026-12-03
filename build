@@ -18,6 +18,12 @@
 #        `--release --injection` = injection points without asserts, to see what a
 #        production build does where an Assert would otherwise trap first
 #
+#   Commitfest entries:
+#     --cf ENTRY             build the cfbot branch for a commitfest patch instead
+#                            of master. ENTRY is an ID (7763), cf/7763, or the URL
+#                            https://commitfest.postgresql.org/patch/7763/.
+#                            Worktree name defaults to cf<ID>. Re-run to refresh.
+#
 #   Management subcommands (forwarded as-is, no build flags added):
 #     -l/--list-worktrees, --clean-worktrees, --remove-worktree, --commit,
 #     --tag, --sync-fork, --update-source, --indent,
@@ -68,6 +74,7 @@ exec_backend=false  # Windows-style EXEC_BACKEND process model
 build_system=meson  # meson | make (mirrors --build-system, still forwarded)
 prefix_root="$HOME/pgdev/installations"
 worktree_name=""
+cf_entry=""         # --cf value (commitfest ID / URL), still forwarded
 mgmt=0              # 1 if any management token is present
 PASS=()             # args forwarded to pg_build.py (wrapper-only flags removed)
 prev=""
@@ -106,6 +113,7 @@ for arg in "$@"; do
   [[ "$prev" == "--build-system" ]] && build_system="$arg"
   [[ "$prev" == "--prefix" ]] && prefix_root="${arg/#\~/$HOME}"
   [[ "$prev" == "--worktree-name" ]] && worktree_name="$arg"
+  [[ "$prev" == "--cf" ]] && cf_entry="$arg"
   prev="$arg"
 
   case "$arg" in
@@ -237,7 +245,22 @@ if [[ $mgmt -eq 1 ]]; then
 fi
 
 # --- otherwise, build: pick one flag set, then invoke once ---
-COMMON=(--prefix ~/pgdev/installations --branch master --capture-output "${REPO_ARGS[@]}")
+# A commitfest entry replaces the default --branch master, and its worktree
+# name defaults to cf<ID> (made explicit here so the post-build step sees it).
+if [[ -n "$cf_entry" ]]; then
+  BASE_REF=()
+  if [[ -z "$worktree_name" ]]; then
+    if [[ "$cf_entry" =~ ([0-9]+)/?$ ]]; then
+      PASS+=(--worktree-name "cf${BASH_REMATCH[1]}")
+    else
+      echo "cannot parse commitfest entry from '$cf_entry'" >&2
+      exit 2
+    fi
+  fi
+else
+  BASE_REF=(--branch master)
+fi
+COMMON=(--prefix ~/pgdev/installations "${BASE_REF[@]}" --capture-output "${REPO_ARGS[@]}")
 
 # PostgreSQL has no configure/meson option for EXEC_BACKEND; it is a CPP define.
 eb_cflag=""; [[ "$exec_backend" == "true" ]] && eb_cflag=" -DEXEC_BACKEND"

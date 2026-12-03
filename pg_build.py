@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 import os
+import re
 import sys
 import shutil
 import subprocess
@@ -80,13 +81,59 @@ def stop_postgres(pg_home: Path, pgdata: Path, port: int):
 # -----------------------------
 # Worktree setup
 # -----------------------------
+CF_REMOTE = "commitfest"
+CF_DEFAULT_URL = "https://github.com/postgresql-cfbot/postgresql.git"
+
+
+def parse_cf_entry(entry: str) -> int:
+    """Return the commitfest patch ID from an ID, a cf/N ref, or a commitfest URL.
+
+    Accepts e.g. "7763", "cf/7763", "https://commitfest.postgresql.org/patch/7763/".
+    """
+    m = re.search(r"(\d+)/?$", entry.strip())
+    if not m:
+        raise ValueError(f"cannot parse commitfest entry from {entry!r}")
+    return int(m.group(1))
+
+
+def fetch_cf_branch(repo_root: Path, cf_id: int, cf_url: str) -> str:
+    """Make sure the cfbot remote exists and fetch only its cf/<id> branch.
+
+    The cfbot repository has thousands of branches, so the remote is added with
+    skipFetchAll so that the "git fetch --all" done elsewhere never pulls them
+    all; only the requested branch is fetched, into commitfest/cf/<id>.
+    Returns the remote-tracking ref.
+    """
+    remotes = subprocess.run(["git", "remote"], cwd=repo_root,
+                             capture_output=True, text=True).stdout.splitlines()
+    if CF_REMOTE not in remotes:
+        log.info(f"🔗 Adding {CF_REMOTE} remote ({cf_url})")
+        run(["git", "remote", "add", "--no-tags", CF_REMOTE, cf_url], cwd=repo_root)
+    else:
+        current = subprocess.run(["git", "remote", "get-url", CF_REMOTE], cwd=repo_root,
+                                 capture_output=True, text=True).stdout.strip()
+        if current != cf_url:
+            log.info(f"🔗 Updating {CF_REMOTE} URL: {current} → {cf_url}")
+            run(["git", "remote", "set-url", CF_REMOTE, cf_url], cwd=repo_root)
+    run(["git", "config", f"remote.{CF_REMOTE}.skipFetchAll", "true"], cwd=repo_root)
+
+    branch = f"cf/{cf_id}"
+    remote_ref = f"{CF_REMOTE}/{branch}"
+    log.info(f"⬇️ Fetching {branch} from {CF_REMOTE}")
+    run(["git", "fetch", "--no-tags", CF_REMOTE,
+         f"+refs/heads/{branch}:refs/remotes/{remote_ref}"], cwd=repo_root)
+    return remote_ref
+
+
 def setup_worktree(repo_root: Path,
                    worktree_dir: Path,
                    branch: Optional[str],
                    tag: Optional[str],
                    commit: Optional[str],
                    repo_url: str,
-                   upstream_url: Optional[str] = None) -> Path:
+                   upstream_url: Optional[str] = None,
+                   cf_id: Optional[int] = None,
+                   cf_url: str = CF_DEFAULT_URL) -> Path:
     repo_root = repo_root.resolve()
     worktree_dir = worktree_dir.resolve()
     repo_root.parent.mkdir(parents=True, exist_ok=True)
@@ -118,15 +165,17 @@ def setup_worktree(repo_root: Path,
                 log.info(f"🔗 Updating {remote} URL: {current_url} → {expected_url}")
                 run(["git", "remote", "set-url", remote, expected_url], cwd=repo_root)
 
-    checkout_ref = branch or tag or commit
+    checkout_ref = f"cf/{cf_id}" if cf_id is not None else (branch or tag or commit)
     if not checkout_ref:
-        log.error("❌ Must supply branch, tag, or commit.")
+        log.error("❌ Must supply branch, tag, commit, or commitfest entry.")
         sys.exit(1)
 
     # Ensure repo is ready
     run(["git", "status"], cwd=repo_root)
     run(["git", "fetch", "--all"], cwd=repo_root)
     run(["git", "worktree", "prune"], cwd=repo_root)
+
+    cf_remote_ref = fetch_cf_branch(repo_root, cf_id, cf_url) if cf_id is not None else None
 
     # Remove existing worktree if present
     if worktree_dir.exists():
@@ -157,10 +206,20 @@ def setup_worktree(repo_root: Path,
         remote_base = f"upstream/{checkout_ref}"
     else:
         remote_base = f"origin/{checkout_ref}"
-    log.info(f"📌 Basing worktree on {remote_base}")
+    if not cf_remote_ref:
+        log.info(f"📌 Basing worktree on {remote_base}")
 
+    # Commitfest entry: local branch cf/<id> reset to the cfbot branch
+    if cf_remote_ref:
+        cf_in_use = any(line == f"branch refs/heads/{checkout_ref}" for line in result)
+        local_branch = f"{checkout_ref}_{worktree_dir.name}" if cf_in_use else checkout_ref
+        if cf_in_use:
+            log.info(f"⚠️ Branch {checkout_ref} is already used in another worktree, using {local_branch}")
+        log.info(f"📌 Basing worktree on {cf_remote_ref}")
+        run(["git", "worktree", "add", "-B", local_branch,
+             str(worktree_dir), cf_remote_ref], cwd=repo_root)
     # For commits, create detached HEAD worktree
-    if commit:
+    elif commit:
         run(["git", "worktree", "add", "--detach", str(worktree_dir), checkout_ref], cwd=repo_root)
     elif checkout_ref in branches_in_use:
         unique_branch = f"{checkout_ref}_{worktree_dir.name}"
@@ -612,7 +671,9 @@ def build_instance(pg_home: Path,
 
     # Setup worktree if needed
     if not worktree_dir.exists() or (not skip_build and force_worktree) or args.force_worktree:
-        source_path = setup_worktree(source_dir, worktree_dir, branch, tag, args.commit, args.repo_url, args.upstream_url)
+        source_path = setup_worktree(source_dir, worktree_dir, branch, tag, args.commit, args.repo_url, args.upstream_url,
+                                     cf_id=getattr(args, "cf_id", None),
+                                     cf_url=getattr(args, "cf_url", CF_DEFAULT_URL))
     else:
         source_path = worktree_dir
         log.info(f"⏭️  Using existing worktree at {source_path}")
@@ -1054,6 +1115,13 @@ def main():
                         help="Tag to check out (mutually exclusive with --branch and --commit)")
     parser.add_argument("--commit", type=str,
                         help="Commit hash to check out (mutually exclusive with --branch and --tag)")
+    parser.add_argument("--cf", type=str, metavar="ENTRY",
+                        help="Commitfest entry to check out from the cfbot repo: an ID (7763), "
+                             "cf/7763, or https://commitfest.postgresql.org/patch/7763/. "
+                             "Mutually exclusive with --branch/--tag/--commit; "
+                             "--worktree-name defaults to cf<ID>")
+    parser.add_argument("--cf-url", type=str, default=CF_DEFAULT_URL,
+                        help=f"cfbot repository URL for the '{CF_REMOTE}' remote (default: {CF_DEFAULT_URL})")
     parser.add_argument("--patch", type=str, nargs="+",
                         help="Patch file(s) or glob pattern to apply via git am")
     parser.add_argument("--meson-flags", type=str,
@@ -1361,12 +1429,22 @@ def main():
 
     source_dir = prefix / "source"
 
+    # Commitfest entry
+    args.cf_id = None
+    if args.cf:
+        try:
+            args.cf_id = parse_cf_entry(args.cf)
+        except ValueError as e:
+            parser.error(f"--cf: {e}")
+        if not args.worktree_name:
+            args.worktree_name = f"cf{args.cf_id}"
+
     # Validate mutually exclusive options
-    ref_count = sum([bool(args.branch), bool(args.tag), bool(args.commit)])
+    ref_count = sum([bool(args.branch), bool(args.tag), bool(args.commit), args.cf_id is not None])
     if ref_count == 0:
-        parser.error("One of --branch, --tag, or --commit is required")
+        parser.error("One of --branch, --tag, --commit, or --cf is required")
     if ref_count > 1:
-        parser.error("--branch, --tag, and --commit are mutually exclusive")
+        parser.error("--branch, --tag, --commit, and --cf are mutually exclusive")
 
     if args.coverage and args.build_system != "meson":
         parser.error("--coverage is only supported with --build-system meson")

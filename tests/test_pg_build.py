@@ -1299,3 +1299,121 @@ class TestVerifySeries:
             pg_build.verify_series(tmp_prefix, "dev", base, "meson")
         # Should not have checked out the 3rd commit after the 2nd failed.
         assert state["checkouts"] == 2
+
+
+# ============================================================
+# Tests for commitfest (--cf) support
+# ============================================================
+
+class TestParseCfEntry:
+    @pytest.mark.parametrize("entry", [
+        "7763", "cf/7763", " 7763 ",
+        "https://commitfest.postgresql.org/patch/7763/",
+        "https://commitfest.postgresql.org/patch/7763",
+    ])
+    def test_valid(self, entry):
+        assert pg_build.parse_cf_entry(entry) == 7763
+
+    @pytest.mark.parametrize("entry", ["", "abc", "https://commitfest.postgresql.org/patch/"])
+    def test_invalid(self, entry):
+        with pytest.raises(ValueError):
+            pg_build.parse_cf_entry(entry)
+
+
+def _git(*a, cwd):
+    subprocess.run(["git", *a], cwd=cwd, check=True, capture_output=True, text=True)
+
+
+def _git_out(*a, cwd):
+    return subprocess.run(["git", *a], cwd=cwd, check=True, capture_output=True,
+                          text=True).stdout.strip()
+
+
+@pytest.fixture
+def cf_repos(tmp_path):
+    """Local stand-ins: an origin repo with master, and a cfbot repo with cf/7763."""
+    env_cfg = ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "init.defaultBranch=master"]
+    origin = tmp_path / "origin"
+    origin.mkdir()
+    subprocess.run(["git", *env_cfg, "init", "-q"], cwd=origin, check=True)
+    (origin / "f").write_text("base\n")
+    _git("add", "f", cwd=origin)
+    subprocess.run(["git", *env_cfg, "commit", "-qm", "base"], cwd=origin, check=True)
+
+    cfbot = tmp_path / "cfbot"
+    subprocess.run(["git", "clone", "-q", str(origin), str(cfbot)], check=True)
+    _git("checkout", "-qb", "cf/7763", cwd=cfbot)
+    (cfbot / "f").write_text("patched\n")
+    subprocess.run(["git", *env_cfg, "commit", "-qam", "[CF 7763] patch"], cwd=cfbot, check=True)
+    _git("checkout", "-qb", "cf/1111", "master", cwd=cfbot)
+    return origin, cfbot, _git_out("rev-parse", "cf/7763", cwd=cfbot)
+
+
+class TestSetupWorktreeCommitfest:
+    def test_creates_cf_worktree(self, cf_repos, tmp_path):
+        origin, cfbot, cf_sha = cf_repos
+        repo_root = tmp_path / "source"
+        wt = tmp_path / "worktrees" / "cf7763"
+        pg_build.setup_worktree(repo_root, wt, None, None, None, str(origin),
+                                cf_id=7763, cf_url=str(cfbot))
+
+        assert _git_out("rev-parse", "HEAD", cwd=wt) == cf_sha
+        assert _git_out("rev-parse", "--abbrev-ref", "HEAD", cwd=wt) == "cf/7763"
+        assert (wt / "f").read_text() == "patched\n"
+        # Only the requested cfbot branch is fetched, and fetch --all skips the remote
+        refs = _git_out("for-each-ref", "--format=%(refname)", "refs/remotes/commitfest",
+                        cwd=repo_root).splitlines()
+        assert refs == ["refs/remotes/commitfest/cf/7763"]
+        assert _git_out("config", "remote.commitfest.skipFetchAll", cwd=repo_root) == "true"
+
+    def test_rerun_refreshes_to_new_cfbot_head(self, cf_repos, tmp_path):
+        origin, cfbot, _ = cf_repos
+        repo_root = tmp_path / "source"
+        wt = tmp_path / "worktrees" / "cf7763"
+        pg_build.setup_worktree(repo_root, wt, None, None, None, str(origin),
+                                cf_id=7763, cf_url=str(cfbot))
+
+        # cfbot force-pushes a new version of the patch
+        _git("checkout", "-q", "cf/7763", cwd=cfbot)
+        (cfbot / "f").write_text("v2\n")
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t",
+                        "commit", "-q", "--amend", "-am", "[CF 7763] v2"], cwd=cfbot, check=True)
+        new_sha = _git_out("rev-parse", "HEAD", cwd=cfbot)
+
+        pg_build.setup_worktree(repo_root, wt, None, None, None, str(origin),
+                                cf_id=7763, cf_url=str(cfbot))
+        assert _git_out("rev-parse", "HEAD", cwd=wt) == new_sha
+
+    def test_branch_in_use_gets_unique_name(self, cf_repos, tmp_path):
+        origin, cfbot, cf_sha = cf_repos
+        repo_root = tmp_path / "source"
+        wt1 = tmp_path / "worktrees" / "cf7763"
+        wt2 = tmp_path / "worktrees" / "other"
+        pg_build.setup_worktree(repo_root, wt1, None, None, None, str(origin),
+                                cf_id=7763, cf_url=str(cfbot))
+        pg_build.setup_worktree(repo_root, wt2, None, None, None, str(origin),
+                                cf_id=7763, cf_url=str(cfbot))
+        assert _git_out("rev-parse", "--abbrev-ref", "HEAD", cwd=wt2) == "cf/7763_other"
+        assert _git_out("rev-parse", "HEAD", cwd=wt2) == cf_sha
+
+
+class TestMainCommitfestArgs:
+    def _main(self, argv, tmp_path):
+        with patch.object(sys, "argv", ["pg_build.py", "--prefix", str(tmp_path)] + argv), \
+             patch("pg_build.build_instance") as bi:
+            pg_build.main()
+        return bi
+
+    def test_cf_defaults_worktree_name(self, tmp_path):
+        bi = self._main(["--cf", "https://commitfest.postgresql.org/patch/7763/"], tmp_path)
+        assert pg_build.args.cf_id == 7763
+        assert pg_build.args.worktree_name == "cf7763"
+        assert bi.call_args[0][4] == "cf7763"
+
+    def test_cf_conflicts_with_branch(self, tmp_path):
+        with pytest.raises(SystemExit):
+            self._main(["--cf", "7763", "--branch", "master", "--worktree-name", "x"], tmp_path)
+
+    def test_cf_bad_entry(self, tmp_path):
+        with pytest.raises(SystemExit):
+            self._main(["--cf", "nope"], tmp_path)
