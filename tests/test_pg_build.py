@@ -1417,3 +1417,104 @@ class TestMainCommitfestArgs:
     def test_cf_bad_entry(self, tmp_path):
         with pytest.raises(SystemExit):
             self._main(["--cf", "nope"], tmp_path)
+
+
+# ============================================================
+# Tests for worktree branch cleanup
+# ============================================================
+
+def _gitc(cwd, *args):
+    return subprocess.run(["git", *args], cwd=cwd, check=True,
+                          capture_output=True, text=True).stdout
+
+
+@pytest.fixture
+def git_source(tmp_prefix):
+    """A real git repo at prefix/source with one commit on master."""
+    source = tmp_prefix / "source"
+    source.mkdir()
+    _gitc(source, "init", "-q", "-b", "master")
+    _gitc(source, "config", "user.email", "test@example.com")
+    _gitc(source, "config", "user.name", "Test")
+    (source / "README").write_text("x\n")
+    _gitc(source, "add", "README")
+    _gitc(source, "commit", "-q", "-m", "init")
+    (tmp_prefix / "worktrees").mkdir()
+    return source
+
+
+def _branches(source):
+    return _gitc(source, "branch", "--format", "%(refname:short)").split()
+
+
+class TestWorktreeBranchCleanup:
+    """remove_worktree()/clean_worktrees() delete only script-created branches."""
+
+    def test_is_script_branch(self):
+        assert pg_build.is_script_branch("master_dev", "dev")
+        assert pg_build.is_script_branch("cf/1234", "cf1234")
+        assert pg_build.is_script_branch("cf/1234_other", "other")
+        assert not pg_build.is_script_branch("master", "dev")
+        assert not pg_build.is_script_branch("REL_17_STABLE", "dev")
+        assert not pg_build.is_script_branch("master_devel", "dev")
+
+    def test_worktree_branch_detached(self, tmp_prefix, git_source):
+        wt = tmp_prefix / "worktrees" / "det"
+        _gitc(git_source, "worktree", "add", "-q", "--detach", str(wt), "master")
+        assert pg_build.worktree_branch(git_source, wt) is None
+
+    def test_remove_deletes_unique_branch(self, tmp_prefix, git_source):
+        wt = tmp_prefix / "worktrees" / "dev"
+        _gitc(git_source, "worktree", "add", "-q", "-b", "master_dev", str(wt), "master")
+        assert pg_build.worktree_branch(git_source, wt) == "master_dev"
+
+        pg_build.remove_worktree(tmp_prefix, "dev")
+
+        assert not wt.exists()
+        assert "master_dev" not in _branches(git_source)
+        assert "master" in _branches(git_source)
+
+    def test_remove_deletes_cf_branch(self, tmp_prefix, git_source):
+        wt = tmp_prefix / "worktrees" / "cf1234"
+        _gitc(git_source, "worktree", "add", "-q", "-b", "cf/1234", str(wt), "master")
+
+        pg_build.remove_worktree(tmp_prefix, "cf1234")
+
+        assert "cf/1234" not in _branches(git_source)
+
+    def test_remove_keeps_shared_ref_branch(self, tmp_prefix, git_source):
+        _gitc(git_source, "branch", "REL_17_STABLE")
+        wt = tmp_prefix / "worktrees" / "rel17"
+        _gitc(git_source, "worktree", "add", "-q", str(wt), "REL_17_STABLE")
+
+        pg_build.remove_worktree(tmp_prefix, "rel17")
+
+        assert not wt.exists()
+        assert "REL_17_STABLE" in _branches(git_source)
+
+    def test_remove_keeps_branch_with_unmerged_commits(self, tmp_prefix, git_source):
+        wt = tmp_prefix / "worktrees" / "dev"
+        _gitc(git_source, "worktree", "add", "-q", "-b", "master_dev", str(wt), "master")
+        (wt / "patch.c").write_text("work\n")
+        _gitc(wt, "add", "patch.c")
+        _gitc(wt, "commit", "-q", "-m", "wip")
+
+        pg_build.remove_worktree(tmp_prefix, "dev")
+
+        assert not wt.exists()
+        assert "master_dev" in _branches(git_source)
+
+    def test_clean_deletes_script_branches_only(self, tmp_prefix, git_source):
+        wts = tmp_prefix / "worktrees"
+        _gitc(git_source, "branch", "feature")
+        _gitc(git_source, "worktree", "add", "-q", "-b", "master_a", str(wts / "a"), "master")
+        _gitc(git_source, "worktree", "add", "-q", "-b", "cf/99", str(wts / "cf99"), "master")
+        _gitc(git_source, "worktree", "add", "-q", str(wts / "feat"), "feature")
+
+        pg_build.clean_worktrees(tmp_prefix)
+
+        branches = _branches(git_source)
+        assert "master_a" not in branches
+        assert "cf/99" not in branches
+        assert "feature" in branches
+        assert "master" in branches

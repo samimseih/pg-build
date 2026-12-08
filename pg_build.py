@@ -794,6 +794,60 @@ def sync_fork(prefix: Path):
         sys.exit(1)
 
 # -----------------------------
+# Worktree branch cleanup
+# -----------------------------
+def worktree_branch(source_dir: Path, worktree_dir: Path) -> Optional[str]:
+    """Return the local branch checked out in worktree_dir, or None.
+
+    None covers a detached HEAD, a worktree git does not know about, or a
+    failed git call.
+    """
+    result = run(["git", "worktree", "list", "--porcelain"],
+                 cwd=source_dir, check=False, capture_output=True)
+    if result.returncode != 0 or not result.stdout:
+        return None
+    target = worktree_dir.resolve()
+    for block in result.stdout.split("\n\n"):
+        path = None
+        branch = None
+        for line in block.splitlines():
+            if line.startswith("worktree "):
+                path = Path(line[len("worktree "):]).resolve()
+            elif line.startswith("branch refs/heads/"):
+                branch = line[len("branch refs/heads/"):]
+        if path == target:
+            return branch
+    return None
+
+def is_script_branch(branch: str, worktree_name: str) -> bool:
+    """True if branch looks like one setup_worktree() created for this worktree.
+
+    Those are <ref>_<worktree_name> (ref already used by another worktree)
+    and cf/<id> or cf/<id>_<worktree_name> (commitfest entries).  A bare ref
+    such as master or REL_17_STABLE is shared and never ours to delete.
+    """
+    return branch.endswith(f"_{worktree_name}") or branch.startswith("cf/")
+
+def delete_worktree_branch(source_dir: Path, branch: Optional[str], worktree_name: str):
+    """Delete a script-created branch after its worktree is gone.
+
+    Uses git branch -d, so a branch with commits not merged into its
+    upstream (or HEAD) is kept and reported instead of silently lost.
+    """
+    if not branch:
+        return
+    if not is_script_branch(branch, worktree_name):
+        log.info(f"  Keeping branch {branch} (not created for this worktree)")
+        return
+    result = run(["git", "branch", "-d", branch],
+                 cwd=source_dir, check=False, capture_output=True)
+    if result.returncode == 0:
+        log.info(f"  Deleted branch {branch}")
+    else:
+        log.info(f"  ⚠️ Keeping branch {branch} (unmerged commits or still checked out); "
+                 f"run 'git branch -D {branch}' to drop it")
+
+# -----------------------------
 # Clean worktrees
 # -----------------------------
 def clean_worktrees(prefix: Path):
@@ -824,8 +878,9 @@ def clean_worktrees(prefix: Path):
                 log.info(f"  Stopping cluster at {pgdata_dir}...")
                 run([str(pg_ctl), "-D", str(pgdata_dir), "stop", "-m", "fast"], check=False)
 
-    # Remove worktrees from git
+    # Remove worktrees from git, then the branches created for them
     if source_dir.exists():
+        branches = {w: worktree_branch(source_dir, w) for w in worktrees}
         for worktree in worktrees:
             log.info(f"  Removing {worktree.name}")
             try:
@@ -839,6 +894,9 @@ def clean_worktrees(prefix: Path):
             run(["git", "worktree", "prune"], cwd=source_dir, check=False)
         except Exception:
             pass
+
+        for worktree in worktrees:
+            delete_worktree_branch(source_dir, branches[worktree], worktree.name)
 
     # Remove pghome, pgdata, and activate scripts for each worktree
     for worktree in worktrees:
@@ -893,11 +951,13 @@ def remove_worktree(prefix: Path, worktree_name: str):
 
         log.info(f"🗑️  Removing worktree: {actual_name}")
 
-        # Remove git worktree
+        # Remove git worktree, then the branch created for it
         if source_dir.exists():
+            branch = worktree_branch(source_dir, worktree_dir)
             run(["git", "worktree", "remove", "--force", str(worktree_dir)],
                 cwd=source_dir, check=False)
             run(["git", "worktree", "prune"], cwd=source_dir, check=False)
+            delete_worktree_branch(source_dir, branch, actual_name)
 
         # Fallback: remove directory if git worktree remove didn't
         if worktree_dir.exists():
