@@ -1518,3 +1518,56 @@ class TestWorktreeBranchCleanup:
         assert "cf/99" not in branches
         assert "feature" in branches
         assert "master" in branches
+
+
+class TestCfRemoteRefCleanup:
+    """Removing a --cf worktree also drops its commitfest/cf/<id> remote ref."""
+
+    def _remote_refs(self, repo_root):
+        return _git_out("for-each-ref", "--format=%(refname)", "refs/remotes/commitfest",
+                        cwd=repo_root).splitlines()
+
+    def test_remove_deletes_cf_remote_ref(self, cf_repos, tmp_path):
+        origin, cfbot, _ = cf_repos
+        repo_root = tmp_path / "source"
+        wt = tmp_path / "worktrees" / "cf7763"
+        pg_build.setup_worktree(repo_root, wt, None, None, None, str(origin),
+                                cf_id=7763, cf_url=str(cfbot))
+        assert self._remote_refs(repo_root) == ["refs/remotes/commitfest/cf/7763"]
+
+        pg_build.remove_worktree(tmp_path, "cf7763")
+
+        assert "cf/7763" not in _branches(repo_root)
+        assert self._remote_refs(repo_root) == []
+
+    def test_remote_ref_kept_while_another_cf_worktree_uses_it(self, cf_repos, tmp_path):
+        origin, cfbot, _ = cf_repos
+        repo_root = tmp_path / "source"
+        wt1 = tmp_path / "worktrees" / "cf7763"
+        wt2 = tmp_path / "worktrees" / "other"
+        pg_build.setup_worktree(repo_root, wt1, None, None, None, str(origin),
+                                cf_id=7763, cf_url=str(cfbot))
+        pg_build.setup_worktree(repo_root, wt2, None, None, None, str(origin),
+                                cf_id=7763, cf_url=str(cfbot))
+
+        pg_build.remove_worktree(tmp_path, "cf7763")
+        assert "cf/7763_other" in _branches(repo_root)
+        assert self._remote_refs(repo_root) == ["refs/remotes/commitfest/cf/7763"]
+
+        pg_build.remove_worktree(tmp_path, "other")
+        assert self._remote_refs(repo_root) == []
+
+    def test_remote_ref_kept_when_branch_has_unmerged_commits(self, cf_repos, tmp_path):
+        origin, cfbot, _ = cf_repos
+        repo_root = tmp_path / "source"
+        wt = tmp_path / "worktrees" / "cf7763"
+        pg_build.setup_worktree(repo_root, wt, None, None, None, str(origin),
+                                cf_id=7763, cf_url=str(cfbot))
+        (wt / "g").write_text("mine\n")
+        _git("add", "g", cwd=wt)
+        _git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "wip", cwd=wt)
+
+        pg_build.remove_worktree(tmp_path, "cf7763")
+
+        assert "cf/7763" in _branches(repo_root)
+        assert self._remote_refs(repo_root) == ["refs/remotes/commitfest/cf/7763"]

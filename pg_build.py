@@ -828,6 +828,33 @@ def is_script_branch(branch: str, worktree_name: str) -> bool:
     """
     return branch.endswith(f"_{worktree_name}") or branch.startswith("cf/")
 
+def delete_cf_remote_ref(source_dir: Path, branch: str):
+    """Drop the commitfest/cf/<id> remote-tracking ref of a deleted cf branch.
+
+    fetch_cf_branch() fetches only the one cfbot branch needed, so once no
+    local cf/<id> or cf/<id>_<worktree> branch is left, its remote-tracking
+    ref is just clutter.  It is kept while another worktree's branch for the
+    same entry still exists.
+    """
+    m = re.match(r"cf/(\d+)(?:_.*)?$", branch)
+    if not m:
+        return
+    cf_branch = f"cf/{m.group(1)}"
+    remaining = subprocess.run(
+        ["git", "for-each-ref", "--format=%(refname:short)",
+         f"refs/heads/{cf_branch}", f"refs/heads/{cf_branch}_*"],
+        cwd=source_dir, capture_output=True, text=True).stdout.split()
+    if remaining:
+        return
+    remote_ref = f"refs/remotes/{CF_REMOTE}/{cf_branch}"
+    if subprocess.run(["git", "show-ref", "--verify", "--quiet", remote_ref],
+                      cwd=source_dir).returncode != 0:
+        return
+    result = run(["git", "update-ref", "-d", remote_ref],
+                 cwd=source_dir, check=False, capture_output=True)
+    if result.returncode == 0:
+        log.info(f"  Deleted remote-tracking ref {CF_REMOTE}/{cf_branch}")
+
 def delete_worktree_branch(source_dir: Path, branch: Optional[str], worktree_name: str):
     """Delete a script-created branch after its worktree is gone.
 
@@ -843,6 +870,7 @@ def delete_worktree_branch(source_dir: Path, branch: Optional[str], worktree_nam
                  cwd=source_dir, check=False, capture_output=True)
     if result.returncode == 0:
         log.info(f"  Deleted branch {branch}")
+        delete_cf_remote_ref(source_dir, branch)
     else:
         log.info(f"  ⚠️ Keeping branch {branch} (unmerged commits or still checked out); "
                  f"run 'git branch -D {branch}' to drop it")
